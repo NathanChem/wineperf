@@ -1,0 +1,181 @@
+#!/usr/bin/env python3
+"""Where a Windows program running under Wine or Proton spends its processor time.
+
+perf alone cannot say: Wine maps a PE module's sections as anonymous memory, so perf reports the
+samples as "[unknown]" or as its JIT map, and it does not read PDB symbols. wineperf samples the
+process with perf, puts every sample back into the PE module it belongs to (from the module's
+mapped header and the image size in that header), and names the functions of the modules that have
+a .pdb with llvm-symbolizer.
+
+  wineperf PID|NAME [-s SECONDS] [--pdb module.exe=path/to/module.pdb ...]
+           [--tid TID] [--lines] [--inlines] [--top N] [-o DIR]
+  wineperf --again DIR/TIME [...]      report an earlier recording again (other options)
+
+NAME is matched against the processes' command lines (as pgrep -f does). A .pdb beside its module
+with the same name is found by itself. Needs perf and llvm-symbolizer (llvm); works at
+kernel.perf_event_paranoid 2: user-space samples of one's own processes.
+"""
+import argparse, collections, os, re, struct, subprocess, sys, time
+
+RATE = 997
+
+
+def pe_header(path):
+    """(preferred image base, size of image) of a PE file, or None."""
+    try:
+        with open(path, "rb") as f:
+            h = f.read(4096)
+        if h[:2] != b"MZ":
+            return None
+        pe = struct.unpack_from("<I", h, 0x3C)[0]
+        if h[pe:pe + 4] != b"PE\0\0":
+            return None
+        magic = struct.unpack_from("<H", h, pe + 24)[0]
+        base = struct.unpack_from("<Q" if magic == 0x20B else "<I", h, pe + 24 + (24 if magic == 0x20B else 28))[0]
+        return base, struct.unpack_from("<I", h, pe + 24 + 56)[0]
+    except (OSError, struct.error):
+        return None
+
+
+def modules(maps_text):
+    """The PE modules mapped in a process: [(start, end, path, preferred base)], by start."""
+    first = {}
+    for line in maps_text.splitlines():
+        parts = line.split(None, 5)
+        if len(parts) < 6 or not parts[5].lower().endswith((".exe", ".dll", ".drv", ".sys", ".ocx")):
+            continue
+        start = int(parts[0].split("-")[0], 16)
+        path = parts[5]
+        if path not in first or start < first[path]:
+            first[path] = start
+    out = []
+    for path, start in first.items():
+        head = pe_header(path)
+        if head:
+            out.append((start, start + head[1], path, head[0]))
+    return sorted(out)
+
+
+def find_pid(what):
+    if what.isdigit():
+        return int(what)
+    r = subprocess.run(["pgrep", "-f", what], capture_output=True, text=True).stdout.split()
+    pids = [int(p) for p in r if int(p) != os.getpid()]
+    if not pids:
+        sys.exit(f"no process matches `{what}`")
+    # the one with the most threads: the program itself, not its launcher scripts
+    return max(pids, key=lambda p: len(os.listdir(f"/proc/{p}/task")) if os.path.isdir(f"/proc/{p}/task") else 0)
+
+
+def record(pid, secs, outdir):
+    os.makedirs(outdir, exist_ok=True)
+    base = os.path.join(outdir, time.strftime("%H-%M-%S"))
+    with open(f"/proc/{pid}/maps") as f:
+        maps = f.read()
+    open(base + ".maps", "w").write(maps)
+    names = {}
+    for tid in os.listdir(f"/proc/{pid}/task"):
+        try:
+            names[tid] = open(f"/proc/{pid}/task/{tid}/comm").read().strip()
+        except OSError:
+            pass
+    open(base + ".threads", "w").write("".join(f"{t} {n}\n" for t, n in names.items()))
+    r = subprocess.run(["perf", "record", "-q", "-e", "cpu-clock:u", "-F", str(RATE), "-p", str(pid),
+                        "-o", base + ".data", "--", "sleep", str(secs)], capture_output=True, text=True)
+    if r.returncode != 0 or not os.path.exists(base + ".data"):
+        sys.exit("perf record failed:\n" + r.stderr.strip())
+    return base
+
+
+def report(base, args):
+    mods = modules(open(base + ".maps").read())
+    comm = dict(l.split(None, 1) for l in open(base + ".threads").read().splitlines() if " " in l) \
+        if os.path.exists(base + ".threads") else {}
+    script = subprocess.run(["perf", "script", "-i", base + ".data", "-F", "tid,ip,dso"],
+                            capture_output=True, text=True).stdout
+    by_mod, threads, inside, n = collections.Counter(), collections.Counter(), collections.defaultdict(collections.Counter), 0
+    for line in script.splitlines():
+        m = re.match(r"\s*(\d+)\s+([0-9a-f]+)\s+\((.*)\)", line)
+        if not m:
+            continue
+        tid, ip, dso = m.group(1), int(m.group(2), 16), os.path.basename(m.group(3))
+        if args.tid and tid != str(args.tid):
+            continue
+        n += 1
+        threads[tid] += 1
+        for start, end, path, _ in mods:
+            if start <= ip < end:
+                dso = os.path.basename(path)
+                inside[path][ip - start] += 1
+                break
+        else:
+            if dso.startswith("perf-") or dso in ("[unknown]", "//anon"):
+                dso = f"anonymous memory at {ip >> 28 << 28:#x} (code with no file: a JIT, or a module loaded by hand)"
+        by_mod[dso] += 1
+    if n == 0:
+        sys.exit("no samples: was the process busy, and is perf allowed to sample it?")
+    out = open(base + ".txt", "w")
+
+    def say(s=""):
+        print(s)
+        out.write(s + "\n")
+    say(f"{n} samples, about {n / RATE:.1f} s of one core's time")
+    say("\nby module:")
+    for d, c in by_mod.most_common(args.top):
+        say(f"  {100 * c / n:5.1f}%  {d}")
+    say("\nby thread:")
+    for t, c in threads.most_common(args.top):
+        say(f"  {100 * c / n:5.1f}%  {comm.get(t, '?')} [{t}]")
+    given = dict(p.split("=", 1) for p in args.pdb)
+    for start, end, path, image_base in mods:
+        ips = inside.get(path)
+        if not ips or sum(ips.values()) < n / 200:
+            continue
+        name = os.path.basename(path)
+        pdb = given.get(name) or given.get(name.lower()) or os.path.splitext(path)[0] + ".pdb"
+        if not os.path.exists(pdb):
+            say(f"\ninside {name}: no .pdb (give one with --pdb {name}=PATH); the busiest addresses:")
+            for a, c in ips.most_common(min(args.top, 10)):
+                say(f"  {100 * c / n:5.1f}%  {name}+{a:#x}")
+            continue
+        addrs = sorted(ips)
+        cmd = ["llvm-symbolizer", "--obj=" + path, "--pdb=" + pdb, "--functions=linkage"]
+        if not args.inlines:
+            cmd.append("--no-inlines")
+        r = subprocess.run(cmd, input="".join(f"{image_base + a:#x}\n" for a in addrs), capture_output=True, text=True)
+        fn = collections.Counter()
+        for a, block in zip(addrs, r.stdout.strip().split("\n\n")):
+            rows = block.split("\n")
+            key = rows[0] if rows and rows[0] not in ("", "??") else f"{name}+{a:#x}"
+            if args.lines and len(rows) > 1:
+                where = re.split(r"[/\\]", rows[1])[-1].rsplit(":", 1)[0]
+                key = f"{key}  {where}"
+            fn[key] += ips[a]
+        say(f"\ninside {name} ({100 * sum(ips.values()) / n:.1f}% of all), named from {pdb}:")
+        for f_, c in fn.most_common(args.top):
+            say(f"  {100 * c / n:5.2f}%  {f_[:140]}")
+    print(f"\nkept: {base}.data, .maps, .threads, .txt")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("process", nargs="?", help="process id, or text of its command line")
+    p.add_argument("-s", "--seconds", type=float, default=15)
+    p.add_argument("--pdb", action="append", default=[], metavar="MODULE=PATH")
+    p.add_argument("--tid", type=int, help="only this thread's samples")
+    p.add_argument("--lines", action="store_true", help="by function and source line")
+    p.add_argument("--inlines", action="store_true", help="name the innermost inlined function")
+    p.add_argument("--top", type=int, default=30)
+    p.add_argument("-o", "--out", default="wineperf-out")
+    p.add_argument("--again", metavar="DIR/TIME", help="report an earlier recording again")
+    a = p.parse_args()
+    if a.again:
+        report(a.again, a)
+    elif a.process:
+        report(record(find_pid(a.process), a.seconds, a.out), a)
+    else:
+        p.error("give a process, or --again")
+
+
+if __name__ == "__main__":
+    main()
